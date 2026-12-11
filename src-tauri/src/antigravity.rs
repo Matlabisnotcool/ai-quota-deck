@@ -15,8 +15,10 @@ use crate::quota::{http_failure, now, rfc3339_to_unix, ProviderQuota, QuotaWindo
 
 const PROVIDER: &str = "antigravity";
 const SERVICE_PATH: &str = "exa.language_server_pb.LanguageServerService";
-/// The x64 and ARM builds of the language server differ only in name.
-const LANGUAGE_SERVER_EXES: [&str; 2] = [
+/// The x64, ARM, and Antigravity 2.34+ unified builds of the language server
+/// differ only in name.
+const LANGUAGE_SERVER_EXES: [&str; 3] = [
+    "language_server.exe",
     "language_server_windows_x64.exe",
     "language_server_windows_arm.exe",
 ];
@@ -55,6 +57,39 @@ struct Candidate {
     csrf: String,
     enable_lsp: bool,
     ports: Vec<u16>,
+    http_ports: Vec<u16>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DaemonDiscovery {
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    https_port: Option<u16>,
+    #[serde(default)]
+    http_port: Option<u16>,
+    #[serde(default)]
+    csrf_token: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+fn is_daemon_file_name(name: &str) -> bool {
+    (name.starts_with("hub_") || name.starts_with("ls_")) && name.ends_with(".json")
+}
+
+#[cfg(any(windows, test))]
+fn parse_daemon_file(raw: &str) -> Option<(u32, String, Vec<u16>, Vec<u16>)> {
+    let data: DaemonDiscovery = serde_json::from_str(raw).ok()?;
+    let pid = data.pid.filter(|&pid| pid > 0)?;
+    let csrf = data.csrf_token?.trim().to_string();
+    if csrf.is_empty() {
+        return None;
+    }
+    let ports: Vec<u16> = data.https_port.filter(|&p| p > 0).into_iter().collect();
+    let http_ports: Vec<u16> = data.http_port.filter(|&p| p > 0).into_iter().collect();
+    Some((pid, csrf, ports, http_ports))
 }
 
 struct ParsedCommandLine {
@@ -218,8 +253,11 @@ fn order_candidates(candidates: &mut [Candidate]) {
 
 #[cfg(windows)]
 mod discovery {
+    use std::collections::HashSet;
     use std::ffi::c_void;
+    use std::path::PathBuf;
     use std::ptr;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR};
@@ -236,33 +274,100 @@ mod discovery {
         RTL_USER_PROCESS_PARAMETERS,
     };
 
-    use super::{is_language_server, parse_cmdline, Candidate, MAX_COMMAND_LINE_CHARS};
+    use super::{
+        is_daemon_file_name, is_language_server, parse_cmdline, parse_daemon_file, Candidate,
+        MAX_COMMAND_LINE_CHARS,
+    };
 
     /// `GetExtendedTcpTable` takes the address family as a bare integer; this
     /// is AF_INET, the only family the language server listens on.
     const AF_INET: u32 = 2;
 
+    /// Antigravity 2.34+ writes its active language server ports and CSRF token
+    /// into `~/.gemini/antigravity/daemon/{hub_,ls_}*.json` instead of passing
+    /// `--csrf_token` on the command line.
+    fn daemon_candidates(live_pids: &HashSet<u32>) -> Vec<Candidate> {
+        let Some(dir) =
+            dirs::home_dir().map(|home| home.join(".gemini").join("antigravity").join("daemon"))
+        else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<(SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                if !is_daemon_file_name(name) {
+                    return None;
+                }
+                let modified = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .unwrap_or(UNIX_EPOCH);
+                Some((modified, entry.path()))
+            })
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut seen_pids = HashSet::new();
+        let mut candidates = Vec::new();
+        for (_, path) in files {
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some((pid, csrf, mut ports, http_ports)) = parse_daemon_file(&raw) else {
+                continue;
+            };
+            if !live_pids.contains(&pid) || !seen_pids.insert(pid) {
+                continue;
+            }
+            if ports.is_empty() && http_ports.is_empty() {
+                ports = listening_ports(pid);
+            }
+            candidates.push(Candidate {
+                pid,
+                csrf,
+                enable_lsp: false,
+                ports,
+                http_ports,
+            });
+        }
+        candidates
+    }
+
     /// The flag reports a language server whose command line could not be
     /// read at all, which is a different thing from no server being there:
     /// an elevated IDE refuses a reader that is not itself elevated.
     pub(super) fn discover() -> (Vec<Candidate>, bool) {
+        let pids = language_server_pids();
+        let live_pids: HashSet<u32> = pids.iter().copied().collect();
+        let mut candidates = daemon_candidates(&live_pids);
+        let discovered_pids: HashSet<u32> = candidates.iter().map(|c| c.pid).collect();
+
         let mut unreadable = false;
-        let candidates = language_server_pids()
-            .into_iter()
-            .filter_map(|pid| {
-                let Some(command_line) = command_line(pid) else {
-                    unreadable = true;
-                    return None;
-                };
-                let parsed = parse_cmdline(&command_line)?;
-                Some(Candidate {
-                    pid,
-                    csrf: parsed.csrf,
-                    enable_lsp: parsed.enable_lsp,
-                    ports: listening_ports(pid),
-                })
-            })
-            .collect();
+        for pid in pids {
+            if discovered_pids.contains(&pid) {
+                continue;
+            }
+            let Some(command_line) = command_line(pid) else {
+                unreadable = true;
+                continue;
+            };
+            let Some(parsed) = parse_cmdline(&command_line) else {
+                continue;
+            };
+            candidates.push(Candidate {
+                pid,
+                csrf: parsed.csrf,
+                enable_lsp: parsed.enable_lsp,
+                ports: listening_ports(pid),
+                http_ports: Vec::new(),
+            });
+        }
         (candidates, unreadable)
     }
 
@@ -431,19 +536,26 @@ fn local_client() -> Result<reqwest::Client, String> {
         .map_err(|error| format!("could not build HTTP client: {error}"))
 }
 
+fn rpc_url_with_scheme(use_https: bool, port: u16, rpc: &str) -> String {
+    let scheme = if use_https { "https" } else { "http" };
+    format!("{scheme}://127.0.0.1:{port}/{SERVICE_PATH}/{rpc}")
+}
+
+#[cfg(test)]
 fn rpc_url(port: u16, rpc: &str) -> String {
-    format!("https://127.0.0.1:{port}/{SERVICE_PATH}/{rpc}")
+    rpc_url_with_scheme(true, port, rpc)
 }
 
 async fn call(
     client: &reqwest::Client,
+    use_https: bool,
     port: u16,
     csrf: &str,
     rpc: &str,
     body: &'static str,
 ) -> Result<reqwest::Response, Failure> {
     let response = client
-        .post(rpc_url(port, rpc))
+        .post(rpc_url_with_scheme(use_https, port, rpc))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header("Connect-Protocol-Version", "1")
         .header("X-Codeium-Csrf-Token", csrf)
@@ -460,8 +572,13 @@ async fn call(
     }
 }
 
-async fn summary(client: &reqwest::Client, port: u16, csrf: &str) -> Result<Summary, Failure> {
-    let response = call(client, port, csrf, "RetrieveUserQuotaSummary", "{}").await?;
+async fn summary(
+    client: &reqwest::Client,
+    use_https: bool,
+    port: u16,
+    csrf: &str,
+) -> Result<Summary, Failure> {
+    let response = call(client, use_https, port, csrf, "RetrieveUserQuotaSummary", "{}").await?;
     let body: SummaryResponse = response
         .json()
         .await
@@ -488,10 +605,22 @@ fn plan_from(status: &UserStatusResponse) -> Option<String> {
 }
 
 /// Never fails the card: the plan is a label on an otherwise complete reading.
-async fn fetch_plan(client: &reqwest::Client, port: u16, csrf: &str) -> Option<String> {
-    let response = call(client, port, csrf, "GetUserStatus", USER_STATUS_BODY)
-        .await
-        .ok()?;
+async fn fetch_plan(
+    client: &reqwest::Client,
+    use_https: bool,
+    port: u16,
+    csrf: &str,
+) -> Option<String> {
+    let response = call(
+        client,
+        use_https,
+        port,
+        csrf,
+        "GetUserStatus",
+        USER_STATUS_BODY,
+    )
+    .await
+    .ok()?;
     let status: UserStatusResponse = response.json().await.ok()?;
     plan_from(&status)
 }
@@ -502,7 +631,12 @@ fn session_fingerprint(csrf: &str) -> u64 {
     hasher.finish()
 }
 
-async fn plan(client: &reqwest::Client, port: u16, csrf: &str) -> Option<String> {
+async fn plan(
+    client: &reqwest::Client,
+    use_https: bool,
+    port: u16,
+    csrf: &str,
+) -> Option<String> {
     let session = session_fingerprint(csrf);
     // Read and release the lock before any await — a MutexGuard must not be
     // held across one.
@@ -522,7 +656,7 @@ async fn plan(client: &reqwest::Client, port: u16, csrf: &str) -> Option<String>
         }
     }
 
-    let fetched = fetch_plan(client, port, csrf).await;
+    let fetched = fetch_plan(client, use_https, port, csrf).await;
     if let Ok(mut guard) = PLAN_CACHE.lock() {
         *guard = Some(CachedPlan {
             plan: fetched.clone(),
@@ -733,9 +867,23 @@ async fn try_fetch() -> ProviderQuota {
     let mut last_failure = None;
     let mut unsupported = false;
     for candidate in &candidates {
-        for &port in candidate.ports.iter().take(MAX_PORTS_PER_PROCESS) {
-            match summary(&client, port, &candidate.csrf).await {
-                Ok(summary) => return live_quota(&client, port, &candidate.csrf, &summary).await,
+        let endpoints = candidate
+            .ports
+            .iter()
+            .take(MAX_PORTS_PER_PROCESS)
+            .map(|&port| (true, port))
+            .chain(
+                candidate
+                    .http_ports
+                    .iter()
+                    .take(MAX_PORTS_PER_PROCESS)
+                    .map(|&port| (false, port)),
+            );
+        for (use_https, port) in endpoints {
+            match summary(&client, use_https, port, &candidate.csrf).await {
+                Ok(summary) => {
+                    return live_quota(&client, use_https, port, &candidate.csrf, &summary).await;
+                }
                 Err(Failure::Unsupported) => {
                     unsupported = true;
                 }
@@ -758,6 +906,7 @@ async fn try_fetch() -> ProviderQuota {
 
 async fn live_quota(
     client: &reqwest::Client,
+    use_https: bool,
     port: u16,
     csrf: &str,
     summary: &Summary,
@@ -767,7 +916,7 @@ async fn live_quota(
         return no_model_quota();
     }
     // Only after the summary succeeded, and only for the label.
-    let plan = plan(client, port, csrf).await;
+    let plan = plan(client, use_https, port, csrf).await;
     // Best-effort and quota-only. A cache write failure must never hide a live
     // reading, and neither the CSRF token nor the raw response reaches this file.
     let _ = write_snapshot(&plan, &windows);
@@ -804,6 +953,7 @@ mod tests {
             csrf: CSRF.to_string(),
             enable_lsp,
             ports: vec![],
+            http_ports: vec![],
         }
     }
 
@@ -893,6 +1043,8 @@ mod tests {
             chars.resize(260, 0);
             chars
         };
+        assert!(is_language_server(&utf16("language_server.exe")));
+        assert!(is_language_server(&utf16("LANGUAGE_SERVER.EXE")));
         assert!(is_language_server(&utf16(
             "language_server_windows_x64.exe"
         )));
@@ -901,6 +1053,26 @@ mod tests {
         )));
         assert!(!is_language_server(&utf16("language_server_linux_x64")));
         assert!(!is_language_server(&utf16("Antigravity IDE.exe")));
+    }
+
+    #[test]
+    fn parses_daemon_discovery_file() {
+        assert!(is_daemon_file_name("hub_12481.json"));
+        assert!(is_daemon_file_name("ls_1234.json"));
+        assert!(!is_daemon_file_name("other.json"));
+        assert!(!is_daemon_file_name("hub_12481.txt"));
+
+        let raw = format!(
+            r#"{{"pid":7912,"httpsPort":12480,"httpPort":12481,"lsVersion":"2.39.0","csrfToken":"{CSRF}"}}"#
+        );
+        let (pid, csrf, ports, http_ports) = parse_daemon_file(&raw).unwrap();
+        assert_eq!(pid, 7912);
+        assert_eq!(csrf, CSRF);
+        assert_eq!(ports, vec![12480]);
+        assert_eq!(http_ports, vec![12481]);
+
+        assert!(parse_daemon_file(r#"{"pid":0,"csrfToken":"abc"}"#).is_none());
+        assert!(parse_daemon_file(r#"{"pid":7912,"csrfToken":""}"#).is_none());
     }
 
     #[test]
